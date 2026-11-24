@@ -162,6 +162,51 @@ def overflow(fixture):
         raise AssertionError("overflow recovery waited behind the normal 30s batch timer")
 
 
+def retired_watch(fixture):
+    fixture.env["UNEARTH_WATCH_BATCH_MS"] = "100"
+    config = Path(fixture.env["XDG_CONFIG_HOME"]) / "fsx"
+    config.mkdir(parents=True)
+    (config / "excludes.tsv").write_text("name\t.git\n")
+    before = fixture.root / "before"
+    after = fixture.root / "after"
+    before.mkdir()
+    (before / "old").touch()
+    with fixture.daemon() as proc:
+        if fixture.status()["backend"] != "inotify":
+            print("retired-watch: skipped (requires inotify)")
+            return
+        # Queue child events on the old descriptor before the backend handles
+        # the parent rename and reinstalls watches with the exclusion policy.
+        proc.send_signal(signal.SIGSTOP)
+        until = time.monotonic() + 3
+        while "\nState:\tT" not in Path(f"/proc/{proc.pid}/status").read_text():
+            assert time.monotonic() < until
+            time.sleep(.01)
+        before.rename(after)
+        (after / "old").unlink()
+        (after / "new").touch()
+        proc.send_signal(signal.SIGCONT)
+
+        # Check the new watch still delivers subsequent changes, after the
+        # rename has become visible. Its marker also orders the history check.
+        def wait_indexed(marker):
+            until = time.monotonic() + 5
+            raw = os.fsencode(marker)
+            while fixture.query(marker).stdout != len(raw).to_bytes(4, "little") + raw:
+                assert time.monotonic() < until, f"missing {marker}"
+                time.sleep(.03)
+
+        wait_indexed(after / "new")
+        later = after / "later"
+        later.touch()
+        wait_indexed(later)
+        assert not fixture.contains(before / "old")
+        assert not fixture.contains(after / "old")
+        assert not any(e["kind"] == "overflow" for e in fixture.status()["history"]), (
+            "retiring a watch for a rename triggered full-root recovery")
+        print("retired-watch: rename and subsequent edits indexed without global recovery")
+
+
 def invalid_config(base):
     for i, value in enumerate(("0", "30001", "garbage")):
         case = base / str(i)
@@ -182,7 +227,7 @@ def invalid_config(base):
 
 def main():
     cases = {"heartbeat": heartbeat, "shutdown": shutdown, "overflow": overflow,
-             "config": invalid_config}
+             "retired-watch": retired_watch, "config": invalid_config}
     args = argparse.ArgumentParser()
     args.add_argument("case", nargs="?", choices=cases)
     choice = args.parse_args().case

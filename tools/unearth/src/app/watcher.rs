@@ -2894,6 +2894,7 @@ fn start_inotify(
         roots: roots.to_vec(),
         paths: HashMap::new(),
         path_to_wd: BTreeMap::new(),
+        retired_watches: HashSet::new(),
         pending_moves: HashMap::new(),
         pending_self_moves: HashMap::new(),
         recently_rebased: HashMap::new(),
@@ -2969,6 +2970,8 @@ struct InotifyWatcher {
     roots: Vec<RootState>,
     paths: HashMap<i32, Arc<Path>>,
     path_to_wd: BTreeMap<Arc<Path>, i32>,
+    // A successful rm_watch queues IN_IGNORED after any older events.
+    retired_watches: HashSet<i32>,
     pending_moves: HashMap<u32, PendingMove>,
     pending_self_moves: HashMap<i32, (PathBuf, std::time::Instant)>,
     recently_rebased: HashMap<i32, std::time::Instant>,
@@ -3225,8 +3228,8 @@ impl InotifyWatcher {
             if let Some(watched) = self.paths.remove(&wd) {
                 self.path_to_wd.remove(&watched);
             }
-            unsafe {
-                libc::inotify_rm_watch(self.fd, wd);
+            if unsafe { libc::inotify_rm_watch(self.fd, wd) } == 0 {
+                self.retired_watches.insert(wd);
             }
         }
     }
@@ -3379,6 +3382,19 @@ impl InotifyWatcher {
                         Actor::unknown(),
                     ));
                     break;
+                }
+                if mask & libc::IN_Q_OVERFLOW != 0 {
+                    // A lost IN_IGNORED can no longer delimit an old watch.
+                    self.retired_watches.clear();
+                } else if self.retired_watches.contains(&wd) {
+                    // The parent move/remove reconciles this subtree. Events
+                    // queued before our rm_watch belong to the old mapping,
+                    // even if the descriptor has since been reassigned.
+                    if mask & libc::IN_IGNORED != 0 {
+                        self.retired_watches.remove(&wd);
+                    }
+                    offset += record_len;
+                    continue;
                 }
                 let base = self.paths.get(&wd).cloned();
                 if mask & libc::IN_IGNORED != 0 {
@@ -4500,6 +4516,7 @@ mod tests {
             }],
             paths: HashMap::new(),
             path_to_wd: BTreeMap::new(),
+            retired_watches: HashSet::new(),
             pending_moves: HashMap::new(),
             pending_self_moves: HashMap::new(),
             recently_rebased: HashMap::new(),
@@ -4536,6 +4553,7 @@ mod tests {
             }],
             paths: HashMap::new(),
             path_to_wd: BTreeMap::new(),
+            retired_watches: HashSet::new(),
             pending_moves: HashMap::new(),
             pending_self_moves: HashMap::new(),
             recently_rebased: HashMap::new(),
@@ -4619,6 +4637,7 @@ mod tests {
             }],
             paths: HashMap::new(),
             path_to_wd: BTreeMap::new(),
+            retired_watches: HashSet::new(),
             pending_moves: HashMap::new(),
             pending_self_moves: HashMap::new(),
             recently_rebased: HashMap::new(),
@@ -4705,6 +4724,7 @@ mod tests {
             roots: Vec::new(),
             paths: HashMap::from([(1, Arc::clone(&old_shared)), (2, Arc::clone(&child_shared))]),
             path_to_wd: BTreeMap::from([(old_shared, 1), (child_shared, 2)]),
+            retired_watches: HashSet::new(),
             pending_moves: HashMap::new(),
             pending_self_moves: HashMap::from([
                 (1, (old.clone(), std::time::Instant::now())),
