@@ -2970,7 +2970,7 @@ struct InotifyWatcher {
     roots: Vec<RootState>,
     paths: HashMap<i32, Arc<Path>>,
     path_to_wd: BTreeMap<Arc<Path>, i32>,
-    // A successful rm_watch queues IN_IGNORED after any older events.
+    // Explicit and automatic removals queue IN_IGNORED after older events.
     retired_watches: HashSet<i32>,
     pending_moves: HashMap<u32, PendingMove>,
     pending_self_moves: HashMap<i32, (PathBuf, std::time::Instant)>,
@@ -3228,7 +3228,12 @@ impl InotifyWatcher {
             if let Some(watched) = self.paths.remove(&wd) {
                 self.path_to_wd.remove(&watched);
             }
-            if unsafe { libc::inotify_rm_watch(self.fd, wd) } == 0 {
+            // The kernel can remove a deleted inode before we process its
+            // parent's event. EINVAL on our live fd means the watch is
+            // already gone, but its final events can still be in our buffer.
+            if unsafe { libc::inotify_rm_watch(self.fd, wd) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+            {
                 self.retired_watches.insert(wd);
             }
         }
@@ -3336,6 +3341,9 @@ impl InotifyWatcher {
             if read < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.kind() == std::io::ErrorKind::WouldBlock {
+                    // All pre-removal events have drained, even if an earlier
+                    // queue overflow dropped an automatic removal's IN_IGNORED.
+                    self.retired_watches.clear();
                     if let Err(error) = wait_for_backend_event(self.fd) {
                         let _ = tx.send(event(
                             Action::Overflow,

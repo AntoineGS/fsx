@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -43,6 +44,17 @@ class Fixture:
         raw = os.fsencode(path)
         assert result.stdout in (b"", len(raw).to_bytes(4, "little") + raw), result.stdout
         return result.stdout != b""
+
+    def wait_indexed(self, path):
+        until = time.monotonic() + 5
+        raw = os.fsencode(path)
+        record = len(raw).to_bytes(4, "little") + raw
+        while True:
+            reply = self.query(path)
+            if reply.returncode == 0 and reply.stdout == record:
+                return
+            assert time.monotonic() < until, f"missing {path}"
+            time.sleep(.03)
 
     def status(self, *, starting=False):
         result = subprocess.run([UNEARTH, "--watch-status-json"], env=self.env,
@@ -162,11 +174,23 @@ def overflow(fixture):
         raise AssertionError("overflow recovery waited behind the normal 30s batch timer")
 
 
-def retired_watch(fixture):
+def queue_watch_events(proc):
+    proc.send_signal(signal.SIGSTOP)
+    until = time.monotonic() + 3
+    while "\nState:\tT" not in Path(f"/proc/{proc.pid}/status").read_text():
+        assert time.monotonic() < until, "test watcher did not stop"
+        time.sleep(.01)
+
+
+def configure_rename_exclusions(fixture):
     fixture.env["UNEARTH_WATCH_BATCH_MS"] = "100"
     config = Path(fixture.env["XDG_CONFIG_HOME"]) / "fsx"
     config.mkdir(parents=True)
     (config / "excludes.tsv").write_text("name\t.git\n")
+
+
+def retired_watch(fixture):
+    configure_rename_exclusions(fixture)
     before = fixture.root / "before"
     after = fixture.root / "after"
     before.mkdir()
@@ -177,11 +201,7 @@ def retired_watch(fixture):
             return
         # Queue child events on the old descriptor before the backend handles
         # the parent rename and reinstalls watches with the exclusion policy.
-        proc.send_signal(signal.SIGSTOP)
-        until = time.monotonic() + 3
-        while "\nState:\tT" not in Path(f"/proc/{proc.pid}/status").read_text():
-            assert time.monotonic() < until
-            time.sleep(.01)
+        queue_watch_events(proc)
         before.rename(after)
         (after / "old").unlink()
         (after / "new").touch()
@@ -189,22 +209,55 @@ def retired_watch(fixture):
 
         # Check the new watch still delivers subsequent changes, after the
         # rename has become visible. Its marker also orders the history check.
-        def wait_indexed(marker):
-            until = time.monotonic() + 5
-            raw = os.fsencode(marker)
-            while fixture.query(marker).stdout != len(raw).to_bytes(4, "little") + raw:
-                assert time.monotonic() < until, f"missing {marker}"
-                time.sleep(.03)
-
-        wait_indexed(after / "new")
+        fixture.wait_indexed(after / "new")
         later = after / "later"
         later.touch()
-        wait_indexed(later)
+        fixture.wait_indexed(later)
         assert not fixture.contains(before / "old")
         assert not fixture.contains(after / "old")
         assert not any(e["kind"] == "overflow" for e in fixture.status()["history"]), (
             "retiring a watch for a rename triggered full-root recovery")
         print("retired-watch: rename and subsequent edits indexed without global recovery")
+
+
+def deleted_watch(fixture, rename):
+    configure_rename_exclusions(fixture)
+    tree = fixture.root / "tree"
+    child = tree / "child"
+    child.mkdir(parents=True)
+    deleted = child / "deleted-file"
+    deleted.touch()
+    with fixture.daemon() as proc:
+        if fixture.status()["backend"] != "inotify":
+            print("deleted-watch: skipped (requires inotify)")
+            return
+        assert fixture.contains(deleted)
+        queue_watch_events(proc)
+        if rename:
+            moved = fixture.root / "renamed"
+            tree.rename(moved)
+            shutil.rmtree(moved)
+        else:
+            # Keep the deleted inode open until after the parent has emitted
+            # its delete event. The final close releases the kernel watch.
+            fd = os.open(child, os.O_DIRECTORY)
+            try:
+                shutil.rmtree(tree)
+            finally:
+                os.close(fd)
+        proc.send_signal(signal.SIGCONT)
+        # Recreate the same path and verify that its replacement watch works.
+        child.mkdir(parents=True)
+        marker = child / "replacement-marker"
+        marker.touch()
+        fixture.wait_indexed(marker)
+        later = child / "later-marker"
+        later.touch()
+        fixture.wait_indexed(later)
+        assert not fixture.contains(deleted)
+        assert not any(e["kind"] == "overflow" for e in fixture.status()["history"]), (
+            "deleting a watched directory triggered full-root recovery")
+        print("deleted-watch: removal and replacement indexed without global recovery")
 
 
 def invalid_config(base):
@@ -227,7 +280,8 @@ def invalid_config(base):
 
 def main():
     cases = {"heartbeat": heartbeat, "shutdown": shutdown, "overflow": overflow,
-             "retired-watch": retired_watch, "config": invalid_config}
+             "retired-watch": retired_watch, "open-delete": lambda f: deleted_watch(f, False),
+             "rename-delete": lambda f: deleted_watch(f, True), "config": invalid_config}
     args = argparse.ArgumentParser()
     args.add_argument("case", nargs="?", choices=cases)
     choice = args.parse_args().case
